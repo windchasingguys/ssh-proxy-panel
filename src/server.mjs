@@ -135,12 +135,18 @@ export function createPanelServer({ supervisor, config, publicDir = DEFAULT_PUBL
     for (const res of clients) writeEvent(res, 'log', { id, line });
   };
 
+  // 流量每秒推一次：面板按这个事件就地改数字，不整块重渲染（不然表格一直在闪）
+  const onTraffic = (payload) => {
+    for (const res of clients) writeEvent(res, 'traffic', payload);
+  };
+
   const onConfigChange = () => {
     for (const res of clients) writeEvent(res, 'config', { configFile: current.configFile });
   };
 
   supervisor.on('change', scheduleState);
   supervisor.on('log', onLog);
+  supervisor.on('traffic', onTraffic);
 
   const heartbeat = setInterval(() => {
     for (const res of clients) {
@@ -734,6 +740,7 @@ export function createPanelServer({ supervisor, config, publicDir = DEFAULT_PUBL
     if (stateTimer) clearTimeout(stateTimer);
     supervisor.off('change', scheduleState);
     supervisor.off('log', onLog);
+    supervisor.off('traffic', onTraffic);
     for (const res of clients) {
       try {
         res.end();

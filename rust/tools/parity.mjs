@@ -12,8 +12,9 @@
  *   2) 生命周期：**顺序**执行（同一份配置里的 localPort 只能被一个进程占用）——
  *      起隧道 → 等 up → 抓快照 → 停隧道 → 等 stopped → 抓快照，两边各跑一遍再比。
  *
- * 允许忽略的字段：ts / uptimeMs / pid / startedAt / upAt / nextRetryAt / panel.port
- * （时间与进程号天然不同；port 是因为两个实例必须用不同端口）。
+ * 允许忽略的字段：ts / uptimeMs / pid / startedAt / upAt / nextRetryAt / panel.port / traffic
+ * （时间与进程号天然不同；port 是因为两个实例必须用不同端口；
+ *   traffic 是真实字节数，两边依次跑、各自看到的探测流量不可能一样，只对照"有没有这个字段"）
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -38,7 +39,7 @@ const keep = has('keep');
 const skipLifecycle = has('skip-lifecycle');
 const tunnelId = argOf('tunnel', 'app');
 
-const IGNORE_KEYS = new Set(['ts', 'uptimeMs', 'pid', 'startedAt', 'upAt', 'nextRetryAt']);
+const IGNORE_KEYS = new Set(['ts', 'uptimeMs', 'pid', 'startedAt', 'upAt', 'nextRetryAt', 'traffic']);
 const IGNORE_PATHS = new Set(['config.panel.port']);
 
 /** 取一个空闲端口：测试一律自己找端口，绝不占用可能已经在跑的实例 */

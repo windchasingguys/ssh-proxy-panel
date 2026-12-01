@@ -50,6 +50,33 @@ async function pickPorts(count) {
   return picked;
 }
 
+/**
+ * 从对外端口真发一次数据（用来验证流量统计：中转必须把字节照转过去并计数）。
+ * 返回实际发出的 / 收回的字节数，方便和面板里的计数对照。
+ */
+function requestThroughTunnel(port, payload) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ port, host: '127.0.0.1' });
+    let reply = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('通过隧道读写超时'));
+    }, 5000);
+    socket.on('connect', () => socket.write(payload));
+    socket.on('data', (chunk) => {
+      reply += chunk.toString('utf8');
+    });
+    socket.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve({ sent: Buffer.byteLength(payload), received: Buffer.byteLength(reply), reply });
+    });
+  });
+}
+
 async function waitFor(label, fn, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let last;
@@ -222,11 +249,61 @@ async function main() {
   const logs = await fetch(`${base}/api/tunnels/ok/logs?lines=50`, { headers }).then((r) => r.json());
   check('日志能拿到 ssh 的 stderr 输出', logs.lines.some((l) => l.text.includes('forwarding')), `${logs.lines.length} 行`);
 
+  // ---- 2.5 流量统计（总计 / 本次，上下行分开） ----
+  const traffic0 = upState.traffic;
+  check(
+    '快照里带流量字段：总计与本次、上下行分开',
+    traffic0 && ['totalUp', 'totalDown', 'sessionUp', 'sessionDown'].every((k) => typeof traffic0[k] === 'number'),
+    JSON.stringify(traffic0),
+  );
+
+  // ssh 不再直接占着对外端口：它退到本机内部端口，对外端口由计量中转接手
+  const runtimeFileNow = path.join(TMP, '.ssh-proxy', 'runtime.json');
+  const listenSpec = (JSON.parse(fs.readFileSync(runtimeFileNow, 'utf8')).find((e) => e.id === 'ok') || {}).spec || '';
+  const internalPort = Number(String(listenSpec).split(':')[1]) || 0;
+  check(
+    '对外端口由面板中转接手（ssh 的 -L 换成内部端口）',
+    /^127\.0\.0\.1:\d+:10\.0\.0\.9:80$/.test(listenSpec) && internalPort !== ports.ok && internalPort > 0,
+    listenSpec,
+  );
+
+  const io = await requestThroughTunnel(ports.ok, 'GET / HTTP/1.1\r\nHost: probe\r\n\r\n');
+  check('中转把数据原样转发到了 ssh 那边', /200 OK/.test(io.reply) && io.received > 0, `${io.sent}B → ${io.received}B`);
+  const traffic1 = await waitFor(
+    '流量计数反映到快照',
+    async () => {
+      const t = await tunnelOf('ok');
+      return t && t.traffic.sessionUp >= io.sent ? t : null;
+    },
+    5000,
+  );
+  check('本次上行按字节累加', traffic1.traffic.sessionUp >= io.sent, `up=${traffic1.traffic.sessionUp} sent=${io.sent}`);
+  check(
+    '本次下行按字节累加',
+    traffic1.traffic.sessionDown > 0 && traffic1.traffic.sessionDown >= io.received,
+    `down=${traffic1.traffic.sessionDown} got=${io.received}`,
+  );
+  check(
+    '总计 ≥ 本次（累计口径包含本次）',
+    traffic1.traffic.totalUp >= traffic1.traffic.sessionUp && traffic1.traffic.totalDown >= traffic1.traffic.sessionDown,
+    JSON.stringify(traffic1.traffic),
+  );
+
   // ---- 3. 关闭 ----
   const stopped = await fetch(`${base}/api/tunnels/ok/stop`, { method: 'POST', headers }).then((r) => r.json());
   check('stop 后状态为 stopped', stopped.tunnel.status === 'stopped', stopped.tunnel.status);
   await sleep(400);
   check('stop 后本地端口已释放', !(await probeTcp(ports.ok)));
+  check('stop 后内部端口也释放了', !(await probeTcp(internalPort)), `port=${internalPort}`);
+  const stoppedTraffic = await tunnelOf('ok');
+  check(
+    '断开后"本次"清零、累计值保留',
+    stoppedTraffic.traffic.sessionUp === 0 && stoppedTraffic.traffic.sessionDown === 0 && stoppedTraffic.traffic.totalUp > 0,
+    JSON.stringify(stoppedTraffic.traffic),
+  );
+  const trafficFile = path.join(TMP, '.ssh-proxy', 'traffic.json');
+  const trafficSaved = fs.existsSync(trafficFile) ? JSON.parse(fs.readFileSync(trafficFile, 'utf8')) : {};
+  check('累计流量落盘（面板重启后不清零）', (trafficSaved.ok?.up || 0) > 0, JSON.stringify(trafficSaved.ok));
 
   // ---- 4. 断线自动重连 ----
   await fetch(`${base}/api/tunnels/flaky/start`, { method: 'POST', headers });

@@ -63,11 +63,13 @@ impl State {
             let Ok(meta) = std::fs::metadata(dir.join(name)) else {
                 return "0".to_string();
             };
+            // 与 JS 的 `Math.round(mtimeMs)` 对齐：mtime 的毫秒部分是小数，截断会差 1ms，
+            // 表现为两边版本号不一致（parity 会把它算成差异）
             let modified = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
+                .map(|d| (d.as_micros() + 500) / 1000)
                 .unwrap_or(0);
             mtime_ms = mtime_ms.max(modified);
             total_size += meta.len();
@@ -1023,6 +1025,11 @@ fn sse_response(state: Arc<State>) -> Resp {
                         Ok(Event::Log { id, line }) => {
                             let payload = json!({ "id": id, "line": line });
                             if tx.send(Ok(sse_frame("log", &payload))).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(Event::Traffic(payload)) => {
+                            if tx.send(Ok(sse_frame("traffic", &payload))).await.is_err() {
                                 return;
                             }
                         }

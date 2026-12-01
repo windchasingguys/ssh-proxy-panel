@@ -23,6 +23,19 @@ export function formatCommand(prefix, args) {
 }
 
 /**
+ * `-L` 的转发规格。
+ *
+ * 平时就是配置里的 `forwardSpec`（对外地址:端口:目标地址:端口），
+ * 面板开着流量统计时 ssh 只监听本机内部端口，对外端口由 `meter.mjs` 的中转占着，
+ * 这时传 listenPort 进来，让 ssh 的转发落到 127.0.0.1:<listenPort> 上。
+ */
+export function forwardSpec(tunnel, listenPort) {
+  const port = Number(listenPort) || 0;
+  if (!port || port === tunnel.localPort) return tunnel.forwardSpec;
+  return `127.0.0.1:${port}:${tunnel.target.host}:${tunnel.target.port}`;
+}
+
+/**
  * 构建 `ssh -N -L ...` 参数。
  * 关键项：
  *  -N            不执行远端命令（纯转发，不占终端）
@@ -32,6 +45,7 @@ export function formatCommand(prefix, args) {
  *  ServerAlive*  半开连接检测，网络断了能自己退出并触发重连
  *
  * options.secret：密码/口令。有它就关掉 BatchMode，并让 ssh 通过 SSH_ASKPASS 取（见 askpassEnv）
+ * options.listenPort：把 -L 的监听端口换成计量中转的内部端口（见 forwardSpec）
  */
 export function buildSshArgs(tunnel, config, options = {}) {
   const cfg = config.ssh;
@@ -65,7 +79,7 @@ export function buildSshArgs(tunnel, config, options = {}) {
 
   args.push(...(cfg.extraArgs || []));
   args.push(...(tunnel.extraArgs || []));
-  args.push('-L', tunnel.forwardSpec);
+  args.push('-L', forwardSpec(tunnel, options.listenPort));
   args.push(via.user ? `${via.user}@${via.host}` : String(via.host));
   return args;
 }

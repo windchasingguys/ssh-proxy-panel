@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -21,10 +21,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::broadcast;
 
 use crate::config::{AuthMode, Config, Supervision, Tunnel};
+use crate::meter::{forward_spec, pick_free_port, TrafficRelay, TrafficStats};
 use crate::secrets::decrypt_secret;
 use crate::ssh::{
-    askpass_env, build_ssh_args, command_prefix, ensure_askpass_helper, format_command, kill_tree,
-    open_url, process_alive, read_cmdline,
+    askpass_env, build_ssh_args, build_ssh_args_with_port, command_prefix, ensure_askpass_helper,
+    format_command, kill_tree, open_url, process_alive, read_cmdline,
 };
 use crate::util::{
     now_ms, probe_host, probe_http, probe_tcp, random_unit, read_json_safe, write_json_atomic,
@@ -45,6 +46,8 @@ pub struct LogLine {
 pub enum Event {
     Change,
     Log { id: String, line: LogLine },
+    /// 流量心跳：`{ ts, tunnels: { <id>: { totalUp, totalDown, sessionUp, sessionDown } } }`
+    Traffic(Value),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +103,12 @@ struct Runtime {
     logs: VecDeque<LogLine>,
     gen: u64,
     retry_gen: u64,
+    /// 流量计数（total 跨重连累计，session 本次连通）
+    traffic: Arc<TrafficStats>,
+    /// 计量中转：占着对外端口，ssh 退到 `listen_port`
+    relay: Option<TrafficRelay>,
+    listen_port: Option<u16>,
+    listen_spec: Option<String>,
 }
 
 impl Runtime {
@@ -127,7 +136,27 @@ impl Runtime {
             logs: VecDeque::new(),
             gen: 0,
             retry_gen: 0,
+            traffic: Arc::new(TrafficStats::default()),
+            relay: None,
+            listen_port: None,
+            listen_spec: None,
         }
+    }
+
+    /// 关掉计量中转并清掉内部端口（停隧道 / 重建 / 面板退出都要走）
+    fn close_relay(&mut self) {
+        if let Some(mut relay) = self.relay.take() {
+            relay.close();
+        }
+        self.listen_port = None;
+        self.listen_spec = None;
+    }
+
+    /// ssh 进程真实的 `-L` 规格（可能是计量中转的内部端口），孤儿回收按它匹配命令行
+    fn recorded_spec(&self) -> String {
+        self.listen_spec
+            .clone()
+            .unwrap_or_else(|| self.tunnel.forward_spec.clone())
     }
 
     fn push_log(&mut self, stream: &str, text: String) -> LogLine {
@@ -153,6 +182,10 @@ pub struct Supervisor {
     data_dir: PathBuf,
     state_file: PathBuf,
     runtime_file: PathBuf,
+    /// 累计流量落盘（`{ <id>: { up, down } }`），面板重启后不清零
+    traffic_file: PathBuf,
+    traffic_dirty: AtomicBool,
+    traffic_flushed_at: AtomicU64,
     askpass_helper: PathBuf,
     shutting_down: AtomicBool,
     quiet: bool,
@@ -169,8 +202,10 @@ impl Supervisor {
         let askpass_helper = ensure_askpass_helper(&data_dir)?;
         let state_file = data_dir.join("state.json");
         let runtime_file = data_dir.join("runtime.json");
+        let traffic_file = data_dir.join("traffic.json");
 
         let persisted = read_json_safe(&state_file).unwrap_or(Value::Null);
+        let saved_traffic = read_json_safe(&traffic_file).unwrap_or(Value::Null);
         let mut runtimes = Vec::with_capacity(config.tunnels.len());
         for tunnel in &config.tunnels {
             let desired = persisted
@@ -179,7 +214,15 @@ impl Supervisor {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(tunnel.auto_start);
             let signature = args_signature(tunnel, &config);
-            runtimes.push(Runtime::new(tunnel.clone(), desired, signature));
+            let rt = Runtime::new(tunnel.clone(), desired, signature);
+            // 累计流量从 disk 恢复：面板重启不清零（隧道删掉时才会被清掉）
+            if let Some(item) = saved_traffic.get(&tunnel.id) {
+                rt.traffic.set_totals(
+                    item.get("up").and_then(|v| v.as_u64()).unwrap_or(0),
+                    item.get("down").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+            }
+            runtimes.push(rt);
         }
 
         let (events, _) = broadcast::channel(256);
@@ -190,6 +233,9 @@ impl Supervisor {
             data_dir,
             state_file,
             runtime_file,
+            traffic_file,
+            traffic_dirty: AtomicBool::new(false),
+            traffic_flushed_at: AtomicU64::new(0),
             askpass_helper,
             shutting_down: AtomicBool::new(false),
             quiet,
@@ -267,7 +313,7 @@ impl Supervisor {
                 Some(json!({
                     "id": rt.id,
                     "pid": pid,
-                    "spec": rt.tunnel.forward_spec,
+                    "spec": rt.recorded_spec(),
                     "at": now_ms(),
                 }))
             })
@@ -279,6 +325,73 @@ impl Supervisor {
 
     async fn supervision(&self) -> Supervision {
         self.config.read().await.supervision.clone()
+    }
+
+    // ------------------------------------------------------------ 流量统计
+
+    /// 把当前累计流量写进 `traffic.json`（最多 5 秒一次；`force` 用于停止/退出，无条件写）
+    fn flush_traffic(&self, force: bool) {
+        if !force && !self.traffic_dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = now_ms();
+        if !force && now.saturating_sub(self.traffic_flushed_at.load(Ordering::Relaxed)) < 5000 {
+            return;
+        }
+        self.traffic_dirty.store(false, Ordering::Relaxed);
+        self.traffic_flushed_at.store(now, Ordering::Relaxed);
+        let data = {
+            let inner = self.lock_inner();
+            let mut data = Map::new();
+            for rt in inner.iter() {
+                let (up, down) = rt.traffic.totals();
+                data.insert(rt.id.clone(), json!({ "up": up, "down": down }));
+            }
+            Value::Object(data)
+        };
+        if let Err(err) = write_json_atomic(&self.traffic_file, &data) {
+            eprintln!("写入 {} 失败: {}", self.traffic_file.display(), err);
+        }
+    }
+
+    /// 每秒推一次流量给面板（SSE `traffic` 事件），顺带按 5 秒粒度落盘
+    async fn pump_traffic(&self) {
+        let (payload, any) = {
+            let inner = self.lock_inner();
+            let mut tunnels = Map::new();
+            for rt in inner.iter() {
+                let (session_up, session_down) = rt.traffic.session();
+                if rt.relay.is_none() && session_up == 0 && session_down == 0 {
+                    continue;
+                }
+                let (total_up, total_down) = rt.traffic.totals();
+                tunnels.insert(
+                    rt.id.clone(),
+                    json!({
+                        "totalUp": total_up,
+                        "totalDown": total_down,
+                        "sessionUp": session_up,
+                        "sessionDown": session_down,
+                    }),
+                );
+            }
+            let any = !tunnels.is_empty();
+            (
+                if any {
+                    Some(json!({ "ts": now_ms(), "tunnels": Value::Object(tunnels) }))
+                } else {
+                    None
+                },
+                any,
+            )
+        };
+        if any {
+            self.traffic_dirty.store(true, Ordering::Relaxed);
+        }
+        if let Some(payload) = payload {
+            self.emit(Event::Traffic(payload));
+        }
+        self.flush_traffic(false);
     }
 
     // ------------------------------------------------------------ 快照
@@ -392,6 +505,8 @@ impl Supervisor {
                         rt.status = Status::Stopped;
                         rt.up_at = None;
                         rt.port_failures = 0;
+                        rt.close_relay();
+                        rt.traffic.reset_session();
                         pid = None;
                     }
                 }
@@ -433,6 +548,7 @@ impl Supervisor {
                 }
             }
         }
+        self.flush_traffic(true);
         self.change();
         self.snapshot_tunnel(id).await
     }
@@ -563,7 +679,7 @@ impl Supervisor {
         let config = self.config.read().await.clone();
 
         // 1) 取隧道、占代次
-        let (tunnel, gen) = {
+        let (tunnel, gen, traffic) = {
             let mut inner = self.lock_inner();
             let Some(idx) = Self::index_of(&inner, id) else {
                 return;
@@ -573,7 +689,7 @@ impl Supervisor {
                 return;
             }
             rt.gen += 1;
-            (rt.tunnel.clone(), rt.gen)
+            (rt.tunnel.clone(), rt.gen, rt.traffic.clone())
         };
 
         // 2) 准备凭据
@@ -637,9 +753,37 @@ impl Supervisor {
             return;
         }
 
-        // 4) 起进程
+        // 4) 计量中转：对外端口归本进程，ssh 退到本机内部端口（只监听 127.0.0.1）
+        let Some(listen_port) = pick_free_port().await else {
+            self.fail_start(id, "找不到空闲端口给流量统计用".to_string())
+                .await;
+            return;
+        };
+        let relay = match TrafficRelay::start(
+            &tunnel.bind_address,
+            tunnel.local_port,
+            listen_port,
+            traffic,
+        )
+        .await
+        {
+            Ok(relay) => relay,
+            Err(err) => {
+                self.fail_start(
+                    id,
+                    format!(
+                        "本地端口 {}:{} 已被其他程序占用（{}）",
+                        tunnel.bind_address, tunnel.local_port, err
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+
+        // 5) 起进程
         let prefix = command_prefix(&tunnel, &config);
-        let args = build_ssh_args(&tunnel, &config, Some(secret.as_str()));
+        let args = build_ssh_args_with_port(&tunnel, &config, Some(secret.as_str()), Some(listen_port));
         let command_line = format_command(&prefix, &args);
         let line = {
             let mut inner = self.lock_inner();
@@ -648,7 +792,7 @@ impl Supervisor {
             };
             let rt = &mut inner[idx];
             if rt.gen != gen || rt.running || !rt.desired {
-                return;
+                return; // relay 在这里随函数返回被 Drop 掉，端口不会漏
             }
             rt.status = Status::Starting;
             rt.started_at = Some(now_ms());
@@ -657,6 +801,10 @@ impl Supervisor {
             rt.last_error = None;
             rt.fatal_spawn = None;
             rt.stopping = false;
+            rt.listen_port = Some(listen_port);
+            rt.listen_spec = Some(forward_spec(&rt.tunnel, Some(listen_port)));
+            rt.traffic.reset_session();
+            rt.relay = Some(relay);
             let text = if secret.is_empty() {
                 format!("▶ {}", command_line)
             } else {
@@ -695,6 +843,13 @@ impl Supervisor {
                 } else {
                     format!("无法启动 ssh ({}): {}", prefix[0], err)
                 };
+                {
+                    let mut inner = self.lock_inner();
+                    if let Some(idx) = Self::index_of(&inner, id) {
+                        inner[idx].close_relay();
+                        inner[idx].traffic.reset_session();
+                    }
+                }
                 self.fail_start(id, hint).await;
                 return;
             }
@@ -773,17 +928,23 @@ impl Supervisor {
         let host = probe_host(&tunnel.bind_address);
 
         loop {
-            {
+            // 有中转时对外端口一启动就能连上（那是本进程在听），所以就绪要看 ssh 自己的内部端口
+            let listen_port = {
                 let inner = self.lock_inner();
-                let current = Self::index_of(&inner, id)
-                    .map(|idx| inner[idx].gen == gen && inner[idx].running)
-                    .unwrap_or(false);
-                if !current {
+                let Some(idx) = Self::index_of(&inner, id) else {
+                    return;
+                };
+                let rt = &inner[idx];
+                if rt.gen != gen || !rt.running {
                     return;
                 }
-            }
+                rt.listen_port
+            };
             let ready = if tunnel.health_url.is_empty() {
-                probe_tcp(tunnel.local_port, &host, 500).await
+                match listen_port {
+                    Some(port) => probe_tcp(port, "127.0.0.1", 500).await,
+                    None => probe_tcp(tunnel.local_port, &host, 500).await,
+                }
             } else {
                 probe_http(&tunnel.health_url, 1500).await
             };
@@ -876,6 +1037,8 @@ impl Supervisor {
                 rt.pid = None;
                 rt.port_failures = 0;
                 rt.next_retry_at = None;
+                rt.close_relay();
+                rt.traffic.reset_session();
             }
             self.record_runtime_locked(&inner);
 
@@ -929,6 +1092,8 @@ impl Supervisor {
         };
         self.dispatch_logs(id, lines);
         self.change();
+        // 连接断了："本次"已在上面归零，累计先落盘（面板崩掉也不丢数）
+        self.flush_traffic(true);
         if schedule {
             self.schedule_retry(id, retry_gen);
         }
@@ -1010,6 +1175,17 @@ impl Supervisor {
                 let interval = supervisor.config.read().await.supervision.watch_interval_ms;
                 tokio::time::sleep(Duration::from_millis(interval.max(200))).await;
                 supervisor.watch().await;
+            }
+        });
+        // 流量心跳：每秒把各隧道的累计/本次计数推给面板
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if supervisor.shutting_down.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                supervisor.pump_traffic().await;
             }
         });
     }
@@ -1292,6 +1468,15 @@ impl Supervisor {
             kill_tree(pid);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+        // 中转也要关：不然面板退出后对外端口还挂着
+        {
+            let mut inner = self.lock_inner();
+            for rt in inner.iter_mut() {
+                rt.close_relay();
+                rt.traffic.reset_session();
+            }
+        }
+        self.flush_traffic(true);
         let _ = write_json_atomic(&self.runtime_file, &json!([]));
     }
 }
@@ -1410,6 +1595,13 @@ fn tunnel_snapshot(config: &Config, rt: &Runtime) -> Value {
         "startedAt": rt.started_at,
         "upAt": rt.up_at,
         "uptimeMs": rt.up_at.map(|up| now_ms().saturating_sub(up)).unwrap_or(0),
+        // total* 跨连接累计，session* 只算这次连上之后（字段顺序与 Node 版一致）
+        "traffic": {
+            "totalUp": rt.traffic.totals().0,
+            "totalDown": rt.traffic.totals().1,
+            "sessionUp": rt.traffic.session().0,
+            "sessionDown": rt.traffic.session().1,
+        },
         "restarts": rt.restarts,
         "failures": rt.failures,
         "lastError": rt.last_error,

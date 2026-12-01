@@ -209,6 +209,7 @@ node src/cli.mjs secret app     # 不开面板也能送一次密码（面板在�
 - **边缘机信息脱敏**：首页默认把 `deploy@edge.example.com:22` 显示成 `d***y@e***.com:22`（IP 显示 `203.***.***.45`），
   端口保留；右上角「显示边缘机 / 隐藏边缘机」一键切换，选择记在浏览器。编辑器、「复制命令」和日志里仍是真实值。
 - **日志抽屉**：ssh 的 stderr 原样保留并实时追加；点抽屉外面任何地方、或按 Esc 就能关。
+- **流量统计**：每张卡片显示 `总计 ↑上行 ↓下行` 与 `本次 ↑上行 ↓下行`（见 §4.3），顶栏还有所有隧道的合计。
 - **登录与退出**：配了凭据时顶栏显示「密钥登录 · 剩 X」和 **退出** 按钮（见 §5）。
 
 ![日志抽屉](docs/panel-logs.png)
@@ -238,8 +239,8 @@ node src/cli.mjs secret app     # 不开面板也能送一次密码（面板在�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/healthz` | 健康检查（免鉴权）：`{ ok, up, authRequired, methods, tokenSource, version }` |
-| GET | `/api/state` | 全部隧道快照 |
-| GET | `/api/events` | SSE 实时推送（`state` / `log`） |
+| GET | `/api/state` | 全部隧道快照（每条隧道带 `traffic`） |
+| GET | `/api/events` | SSE 实时推送（`state` / `log` / `traffic`） |
 | GET | `/api/config` | 完整配置（表单用） |
 | POST | `/api/tunnels` | 新增隧道 |
 | PUT | `/api/tunnels/:id` | 修改（body 里 `id` 不同 = 改名） |
@@ -258,6 +259,33 @@ curl -X POST http://127.0.0.1:7788/api/tunnels \
   -d '{"id":"app","localPort":8080,"target":{"host":"10.0.0.12","port":8080},
        "via":{"user":"deploy","host":"edge.example.com","port":22}}'
 ```
+
+### 4.3 流量统计
+
+每张卡片上有两行数字，上下行分开：
+
+| 显示 | 含义 | 什么时候清零 |
+|---|---|---|
+| `总计 ↑ … ↓ …` | 这条隧道用掉的全部流量（跨重连、跨面板重启） | 只有删掉这条隧道时 |
+| `本次 ↑ … ↓ …` | **这次连上之后**的流量 | 每次重连、每次断开 |
+
+- **怎么来的**：`ssh` 不会报"这条隧道转发了多少字节"，各平台也没有通用的按连接计数接口，
+  所以面板在本机做一跳**计量中转**——对外端口由面板进程监听，`ssh -L` 退到 `127.0.0.1:<随机内部端口>`：
+
+  ```text
+  浏览器/客户端 → 127.0.0.1:8080（面板中转）→ 127.0.0.1:<内部端口>（ssh）→ 边缘机 → 内网服务
+  ```
+
+  客户端发出去的字节记「上行」，回来的字节记「下行」。传输内容是明文字节透传，HTTP/HTTPS/其它 TCP 都不受影响，
+  代价只是本机多一次内存拷贝。
+- **口径**：应用层字节，不含 TCP/IP 头，也不含 ssh 的加密与压缩开销，所以和网卡统计、运营商账单不是一个数。
+  看门狗与 `healthUrl` 的探测也会算进去（每次几十字节）。
+- **落盘**：累计值存在 `.ssh-proxy/traffic.json`（`{ "<id>": { "up": …, "down": … } }`）。
+  想从零开始统计，停掉面板后删掉这个文件即可。
+- **脚本读取**：`GET /api/state` 里每条隧道都有
+  `"traffic": { "totalUp": …, "totalDown": …, "sessionUp": …, "sessionDown": … }`；
+  面板本身靠 SSE 的 `traffic` 事件（每秒一次）就地刷新数字。
+- **卡片上的「复制命令」仍是 `-L 8080:…` 的等价手工命令**，不带中转，可以直接粘到终端里跑。
 
 ---
 
@@ -538,7 +566,8 @@ ssh-proxy/
 │  ├─ secrets.mjs       隧道密码/口令的静态加密（AES-256-GCM + 本机密钥）
 │  ├─ app-root.mjs      资源目录解析（开发 = 项目目录；打包 = exe 所在目录）
 │  ├─ ssh.mjs           参数拼装、askpass 帮手、进程树终止、命令行读取、打开浏览器
-│  ├─ supervisor.mjs    隧道状态机：起停、退避重连、探活、孤儿回收、持久化、配置热更新
+│  ├─ meter.mjs         流量计量中转（占对外端口、按方向计字节，让 ssh 退到内部端口）
+│  ├─ supervisor.mjs    隧道状态机：起停、退避重连、探活、孤儿回收、持久化、配置热更新、流量心跳
 │  ├─ server.mjs        HTTP + SSE + 静态资源 + 配置编辑 + 登录会话
 │  └─ util.mjs          TCP/HTTP 探活、日志切行、时长格式化
 ├─ public/              面板前端（纯静态，无构建、无依赖）
@@ -550,15 +579,15 @@ ssh-proxy/
 ├─ test/
 │  ├─ fake-ssh.mjs      假 ssh（监听本地端口、会调 askpass 校验密码），让测试不需要真服务器
 │  ├─ demo-config.mjs   生成演示配置（ssh 指向 fake-ssh），用于截图和 UI 检查
-│  ├─ smoke.mjs         端到端 97 项：起停/自愈/退避/端口占用/孤儿回收/配置增删改/登录/密钥/隧道密码（--target rust 可跑 Rust 控制器）
-│  └─ ui-check.mjs      无头浏览器 21～49 项：渲染、弹层可见性、脱敏、开关、抽屉、表单、登录/退出、密钥注册
+│  ├─ smoke.mjs         端到端 106 项：起停/自愈/退避/端口占用/孤儿回收/配置增删改/登录/密钥/隧道密码/流量统计（--target rust 可跑 Rust 控制器）
+│  └─ ui-check.mjs      无头浏览器 42 项：渲染、弹层可见性、脱敏、开关、抽屉、表单、登录/退出、密钥注册、流量显示
 ├─ dist/                打包产物（git 忽略）
 ├─ start.cmd            Windows 双击启动（开发态）
 └─ tunnels.example.json
 ```
 
 ```powershell
-npm test                                   # smoke，97 项，不需要浏览器
+npm test                                   # smoke，106 项，不需要浏览器
 node test/demo-config.mjs                  # 生成 .tmp-demo/tunnels.json
 node src/cli.mjs serve --config .tmp-demo/tunnels.json --port 7799
 node test/ui-check.mjs --url http://127.0.0.1:7799/ --allow-write
@@ -577,6 +606,8 @@ node test/ui-check.mjs --url http://127.0.0.1:7799/ --allow-write
 - **单文件首次启动**要解包约 1.2 MB 到 `%LOCALAPPDATA%`（Rust 控制器之后启动是瞬时的）。
 - **会话与"连接时输入"的密码都在内存里**：面板/托盘退出即失效，这是有意的。
 - **一条隧道只能用一种 SSH 认证方式**：想"先试密钥再退回密码"就开两条隧道；自动降级会让失败原因变模糊。
+- **流量统计是"应用层字节"**：面板在本机多做了一跳中转，数字不含 TCP/IP 头与 ssh 加密/压缩开销，
+  和网卡统计、运营商账单对不上；探活探测的几十字节也会算进去。要的是"这条隧道用了多少"这个量级，不是计费口径。
 
 ---
 

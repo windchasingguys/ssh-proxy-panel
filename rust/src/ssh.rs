@@ -60,6 +60,17 @@ fn num(value: f64) -> String {
 
 /// 构建 `ssh -N -L …` 参数（逐条对应 `buildSshArgs`）
 pub fn build_ssh_args(tunnel: &Tunnel, config: &Config, secret: Option<&str>) -> Vec<String> {
+    build_ssh_args_with_port(tunnel, config, secret, None)
+}
+
+/// 同上，但可以把 `-L` 的监听端口换成计量中转的内部端口
+/// （对应 JS `buildSshArgs` 的 `options.listenPort`）
+pub fn build_ssh_args_with_port(
+    tunnel: &Tunnel,
+    config: &Config,
+    secret: Option<&str>,
+    listen_port: Option<u16>,
+) -> Vec<String> {
     let cfg = &config.ssh;
     let auth = &tunnel.auth;
     let has_secret = secret.map(|s| !s.is_empty()).unwrap_or(false);
@@ -134,7 +145,7 @@ pub fn build_ssh_args(tunnel: &Tunnel, config: &Config, secret: Option<&str>) ->
     args.extend(cfg.extra_args.iter().cloned());
     args.extend(tunnel.extra_args.iter().cloned());
     args.push("-L".into());
-    args.push(tunnel.forward_spec.clone());
+    args.push(crate::meter::forward_spec(tunnel, listen_port));
     args.push(match &tunnel.via.user {
         Some(user) if !user.is_empty() => format!("{}@{}", user, tunnel.via.host),
         _ => tunnel.via.host.clone(),

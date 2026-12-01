@@ -55,6 +55,9 @@ function normalize(text) {
     // 程序名不同是刻意的（standalone 二进制），归一化后再比
     .replace(/node src\/cli\.mjs/g, 'ssh-proxy')
     .replace(/node src\\cli\.mjs/g, 'ssh-proxy')
+    // 计量中转的监听端口是每次启动随机要的（`-L 127.0.0.1:<port>:…`、fake-ssh 的转发日志同理），
+    // 两边必然不同，所以回环地址后面的端口一律抹平
+    .replace(/127\.0\.0\.1:\d+/g, '127.0.0.1:<端口>')
     .trim();
 }
 

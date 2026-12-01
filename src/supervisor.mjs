@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sleep, probeTcp, probeHttp, makeLineReader, readJsonSafe } from './util.mjs';
 import { decryptSecret } from './secrets.mjs';
+import { pickFreePort, TrafficRelay } from './meter.mjs';
 import {
   buildSshArgs,
   commandPrefix,
+  forwardSpec,
   formatCommand,
   killTree,
   readCmdline,
@@ -42,6 +44,14 @@ class Runtime {
     this.nextRetryAt = null;
     this.portFailures = 0;
     this.logs = [];
+    // 流量：total* 跨连接累计（含面板重启，落在 traffic.json），session* 每次连上重算
+    this.totalUp = 0;
+    this.totalDown = 0;
+    this.sessionUp = 0;
+    this.sessionDown = 0;
+    this.relay = null; // 计量中转（占着对外端口，ssh 退到 listenPort）
+    this.listenPort = null;
+    this.listenSpec = null;
   }
 
   pushLog(stream, text) {
@@ -84,6 +94,11 @@ export class Supervisor extends EventEmitter {
     this.dataDir = path.join(path.dirname(config.configFile), '.ssh-proxy');
     this.stateFile = path.join(this.dataDir, 'state.json');
     this.runtimeFile = path.join(this.dataDir, 'runtime.json');
+    this.trafficFile = path.join(this.dataDir, 'traffic.json');
+    this.trafficTotals = {}; // id -> { up, down }，从 traffic.json 读出来的累计值
+    this.trafficDirty = false;
+    this.trafficFlushedAt = 0;
+    this.trafficTimer = null;
     this.shuttingDown = false;
     this.watchTimer = null;
   }
@@ -91,12 +106,14 @@ export class Supervisor extends EventEmitter {
   async init({ reapOrphans = true } = {}) {
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.askpassHelper = ensureAskpassHelper(this.dataDir);
+    this.trafficTotals = readJsonSafe(this.trafficFile, {}) || {};
     if (reapOrphans) await this.#reapOrphans();
     this.#build();
     this.watchTimer = setInterval(() => {
       this.#watch().catch((err) => this.logger.error?.('[watch]', err));
     }, this.config.supervision.watchIntervalMs);
     this.watchTimer.unref?.();
+    this.#startTrafficTimer();
     return this;
   }
 
@@ -108,6 +125,9 @@ export class Supervisor extends EventEmitter {
       const desired = typeof saved?.desired === 'boolean' ? saved.desired : Boolean(tunnel.autoStart);
       const rt = new Runtime(tunnel, desired);
       rt.lastArgs = argsSignature(tunnel, this.config);
+      const savedTraffic = this.trafficTotals?.[tunnel.id] || {};
+      rt.totalUp = Math.max(0, Number(savedTraffic.up) || 0);
+      rt.totalDown = Math.max(0, Number(savedTraffic.down) || 0);
       this.runtimes.set(tunnel.id, rt);
     }
   }
@@ -150,9 +170,75 @@ export class Supervisor extends EventEmitter {
   #recordRuntime() {
     const list = [];
     for (const rt of this.runtimes.values()) {
-      if (rt.child?.pid) list.push({ id: rt.id, pid: rt.child.pid, spec: rt.tunnel.forwardSpec, at: Date.now() });
+      // 记的是 ssh 进程真实的 -L 规格（可能是计量中转的内部端口），
+      // 下次启动要按它去命令行里认出"上次没关干净的 ssh"
+      const spec = rt.listenSpec || rt.tunnel.forwardSpec;
+      if (rt.child?.pid) list.push({ id: rt.id, pid: rt.child.pid, spec, at: Date.now() });
     }
     this.#writeJson(this.runtimeFile, list);
+  }
+
+  /* ---------------- 流量统计 ---------------- */
+
+  /** 中转每读一块数据就记一次；dir=up 是发往远端，down 是远端回来的 */
+  #addTraffic(rt, dir, bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return;
+    if (dir === 'up') {
+      rt.sessionUp += n;
+      rt.totalUp += n;
+    } else {
+      rt.sessionDown += n;
+      rt.totalDown += n;
+    }
+    this.trafficDirty = true;
+  }
+
+  /** 每秒把各隧道流量推给面板（SSE），并顺带把累计值落盘（最多 5 秒一次） */
+  #startTrafficTimer() {
+    if (this.trafficTimer) return;
+    this.trafficTimer = setInterval(() => {
+      const tunnels = {};
+      let any = false;
+      for (const rt of this.runtimes.values()) {
+        if (!rt.relay && !rt.sessionUp && !rt.sessionDown) continue;
+        any = true;
+        tunnels[rt.id] = {
+          totalUp: rt.totalUp,
+          totalDown: rt.totalDown,
+          sessionUp: rt.sessionUp,
+          sessionDown: rt.sessionDown,
+        };
+      }
+      if (any) this.emit('traffic', { ts: Date.now(), tunnels });
+      this.#flushTraffic();
+    }, 1000);
+    this.trafficTimer.unref?.();
+  }
+
+  #flushTraffic(force = false) {
+    if (!this.trafficDirty) return;
+    if (!force && Date.now() - this.trafficFlushedAt < 5000) return;
+    this.trafficDirty = false;
+    this.trafficFlushedAt = Date.now();
+    const data = {};
+    for (const rt of this.runtimes.values()) data[rt.id] = { up: rt.totalUp, down: rt.totalDown };
+    this.#writeJson(this.trafficFile, data);
+  }
+
+  /** 关掉计量中转（停隧道 / 重建 / 关闭面板都要走这里，否则对外端口不会释放） */
+  #closeRelay(rt) {
+    const relay = rt.relay;
+    rt.relay = null;
+    rt.listenPort = null;
+    rt.listenSpec = null;
+    if (relay) {
+      try {
+        relay.close();
+      } catch {
+        /* 已经关了 */
+      }
+    }
   }
 
   #writeJson(file, data) {
@@ -240,9 +326,13 @@ export class Supervisor extends EventEmitter {
     rt.clearTimers();
     const child = rt.child;
     if (!child) {
+      this.#closeRelay(rt);
       rt.status = 'stopped';
       rt.upAt = null;
       rt.portFailures = 0;
+      rt.sessionUp = 0;
+      rt.sessionDown = 0;
+      this.#flushTraffic(true);
       this.#change();
       return this.snapshotTunnel(rt);
     }
@@ -345,8 +435,35 @@ export class Supervisor extends EventEmitter {
       return;
     }
 
+    // 流量统计要占着对外端口，ssh 退到本机内部端口上（只监听 127.0.0.1，不对外暴露）
+    let listenPort;
+    try {
+      listenPort = await pickFreePort('127.0.0.1');
+    } catch (err) {
+      this.#failStart(rt, `找不到空闲端口给流量统计用: ${err.message}`);
+      return;
+    }
+    const relay = new TrafficRelay({
+      host: tunnel.bindAddress,
+      port: tunnel.localPort,
+      upstreamPort: listenPort,
+      onBytes: (dir, bytes) => this.#addTraffic(rt, dir, bytes),
+      onError: (err) => this.#log(rt, 'warn', `流量中转异常: ${err.message}`),
+    });
+    try {
+      await relay.listen();
+    } catch (err) {
+      this.#failStart(rt, `本地端口 ${tunnel.bindAddress}:${tunnel.localPort} 已被其他程序占用（${err.code || err.message}）`);
+      return;
+    }
+
     const prefix = commandPrefix(tunnel, this.config);
-    const args = buildSshArgs(tunnel, this.config, { secret });
+    const args = buildSshArgs(tunnel, this.config, { secret, listenPort });
+    rt.relay = relay;
+    rt.listenPort = listenPort;
+    rt.listenSpec = forwardSpec(tunnel, listenPort);
+    rt.sessionUp = 0;
+    rt.sessionDown = 0;
     rt.status = 'starting';
     rt.startedAt = Date.now();
     rt.upAt = null;
@@ -370,6 +487,7 @@ export class Supervisor extends EventEmitter {
         },
       });
     } catch (err) {
+      this.#closeRelay(rt);
       this.#failStart(rt, `无法启动 ssh (${prefix[0]}): ${err.message}`);
       return;
     }
@@ -390,6 +508,8 @@ export class Supervisor extends EventEmitter {
       // 可执行文件都不存在的话，重试没有意义，直接停下并说清楚
       if (err.code === 'ENOENT') {
         rt.fatalSpawn = `找不到 ssh 可执行文件（${prefix[0]}），检查「全局设置」里的 ssh 路径`;
+        // 进程根本没起来，'close' 不一定会来，中转发得自己收拾，否则对外端口会一直挂着
+        this.#closeRelay(rt);
       }
     });
     child.once('close', (code, signal) => {
@@ -427,11 +547,14 @@ export class Supervisor extends EventEmitter {
     const tunnel = rt.tunnel;
     const deadline = Date.now() + this.config.supervision.startTimeoutMs;
     const host = this.#probeHost(tunnel);
+    // 有中转时对外端口一启动就能连上（那是本进程在听），所以就绪要看 ssh 自己的内部端口
+    const probePort = rt.listenPort || tunnel.localPort;
+    const probeHost = rt.listenPort ? '127.0.0.1' : host;
     while (Date.now() < deadline) {
       if (rt.child !== child) return false;
       const ok = tunnel.healthUrl
         ? await probeHttp(tunnel.healthUrl, 1500)
-        : await probeTcp(tunnel.localPort, host, 500);
+        : await probeTcp(probePort, probeHost, 500);
       if (ok) return true;
       await sleep(300);
     }
@@ -443,7 +566,12 @@ export class Supervisor extends EventEmitter {
     rt.pid = null;
     rt.portFailures = 0;
     rt.clearTimers();
+    this.#closeRelay(rt);
     this.#recordRuntime();
+    // 连接已经断了，"本次连通"的计数归零；累计值先落盘再继续（避免面板崩掉丢数）
+    rt.sessionUp = 0;
+    rt.sessionDown = 0;
+    this.#flushTraffic(true);
 
     if (rt.stopping || this.shuttingDown || !rt.desired) {
       rt.stopping = false;
@@ -599,6 +727,9 @@ export class Supervisor extends EventEmitter {
       if (!seen.has(id)) {
         await this.stop(id);
         this.runtimes.delete(id);
+        // 隧道删了，累计流量也一起清掉：同名重建时从 0 开始，免得看到上一条的历史
+        delete this.trafficTotals[id];
+        this.trafficDirty = true;
         removed.push(id);
       }
     }
@@ -669,6 +800,13 @@ export class Supervisor extends EventEmitter {
       startedAt: rt.startedAt,
       upAt: rt.upAt,
       uptimeMs: rt.upAt ? Date.now() - rt.upAt : 0,
+      // total* 从面板第一次跑起来算到现在（跨连接、跨重启），session* 只算这次连上之后
+      traffic: {
+        totalUp: rt.totalUp,
+        totalDown: rt.totalDown,
+        sessionUp: rt.sessionUp,
+        sessionDown: rt.sessionDown,
+      },
       restarts: rt.restarts,
       failures: rt.failures,
       lastError: rt.lastError,
@@ -699,6 +837,8 @@ export class Supervisor extends EventEmitter {
     this.shuttingDown = true;
     if (this.watchTimer) clearInterval(this.watchTimer);
     this.watchTimer = null;
+    if (this.trafficTimer) clearInterval(this.trafficTimer);
+    this.trafficTimer = null;
     const active = [...this.runtimes.values()].filter((rt) => rt.child);
     for (const rt of this.runtimes.values()) rt.clearTimers();
     for (const rt of active) {
@@ -712,6 +852,9 @@ export class Supervisor extends EventEmitter {
         elapsed += 100;
       }
     }
+    // 中转也要关：不然面板退出后对外端口还挂着
+    for (const rt of this.runtimes.values()) this.#closeRelay(rt);
+    this.#flushTraffic(true);
     this.#writeJson(this.runtimeFile, []);
   }
 }

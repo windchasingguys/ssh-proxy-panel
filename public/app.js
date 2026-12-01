@@ -44,6 +44,21 @@ function fmt(ms) {
   return `${h} 小时 ${m % 60} 分`;
 }
 
+/** 字节数写成人话：B / KB / MB / GB（面板只显示，不做换算业务） */
+function fmtBytes(value) {
+  const n = Math.max(0, Number(value) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  let size = n / 1024;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  const digits = size >= 100 ? 0 : size >= 10 ? 1 : 2;
+  return `${size.toFixed(digits)} ${units[index]}`;
+}
+
 function toast(message, type = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
@@ -141,6 +156,18 @@ function viaText(t) {
   return `${user}${user ? '@' : ''}${host}:${via.port}${jump}`;
 }
 
+/** 单条隧道的流量：总计（跨重连累计）与本次（这次连上之后），上下行分开 */
+function trafficHtml(t) {
+  const tr = t.traffic || {};
+  const cell = (key, arrow) =>
+    `<b class="${key.endsWith('Up') ? 'up' : 'down'}" data-traffic="${key}" data-id="${esc(t.id)}">${arrow}${fmtBytes(tr[key])}</b>`;
+  return `
+    <div class="traffic">
+      <span class="traffic-group" title="累计流量：跨重连、跨面板重启都算"><span class="label">总计</span>${cell('totalUp', '↑')}${cell('totalDown', '↓')}</span>
+      <span class="traffic-group" title="这次连通之后的流量，断开即清零"><span class="label">本次</span>${cell('sessionUp', '↑')}${cell('sessionDown', '↓')}</span>
+    </div>`;
+}
+
 function card(t) {
   const status = STATUS_TEXT[t.status] || t.status;
   const uptime = t.upAt ? `<span>已连通 <b data-uptime="${esc(t.id)}">${fmt(t.uptimeMs)}</b></span>` : '';
@@ -174,6 +201,7 @@ function card(t) {
       ${restarts}
       ${failures}
     </div>
+    ${trafficHtml(t)}
     ${t.lastError ? `<p class="err">${esc(t.lastError)}</p>` : ''}
     <footer>
       ${t.auth?.needsSecret ? `<button class="btn small primary" data-act="secret" data-id="${esc(t.id)}">输入密码</button>` : ''}
@@ -185,6 +213,44 @@ function card(t) {
   </article>`;
 }
 
+function trafficTotals() {
+  return (state.tunnels || []).reduce(
+    (acc, t) => {
+      acc.up += Number(t.traffic?.totalUp) || 0;
+      acc.down += Number(t.traffic?.totalDown) || 0;
+      return acc;
+    },
+    { up: 0, down: 0 },
+  );
+}
+
+function trafficChipHtml() {
+  const totals = trafficTotals();
+  return `<span class="chip" id="chip-traffic" title="所有隧道累计流量（应用层字节，不含协议头与 ssh 加密开销）">流量 <b>↑${fmtBytes(totals.up)}</b> <b>↓${fmtBytes(totals.down)}</b></span>`;
+}
+
+/** 流量事件每秒一次：就地改数字，不整块重渲染（否则卡片会一直闪） */
+function paintTraffic(tunnels) {
+  const list = tunnels || {};
+  for (const t of state.tunnels || []) {
+    if (list[t.id]) t.traffic = list[t.id];
+  }
+  for (const [id, data] of Object.entries(list)) {
+    for (const key of ['totalUp', 'totalDown', 'sessionUp', 'sessionDown']) {
+      const arrow = key.endsWith('Up') ? '↑' : '↓';
+      for (const el of document.querySelectorAll(`[data-traffic="${key}"]`)) {
+        if (el.dataset.id !== id) continue;
+        el.textContent = `${arrow}${fmtBytes(data[key])}`;
+      }
+    }
+  }
+  const chip = $('chip-traffic');
+  if (chip) {
+    const totals = trafficTotals();
+    chip.innerHTML = `流量 <b>↑${fmtBytes(totals.up)}</b> <b>↓${fmtBytes(totals.down)}</b>`;
+  }
+}
+
 function render() {
   const tunnels = state.tunnels || [];
   $('grid').innerHTML = tunnels.map(card).join('');
@@ -194,6 +260,7 @@ function render() {
     <span class="chip">隧道 <b>${s.total ?? tunnels.length}</b></span>
     <span class="chip">已连通 <b>${s.up ?? 0}</b></span>
     <span class="chip">运行中 <b>${s.desired ?? 0}</b></span>
+    ${trafficChipHtml()}
     ${s.failed ? `<span class="chip" style="color:#f87171">已暂停 <b style="color:#f87171">${s.failed}</b></span>` : ''}`;
   if (state.panel?.configFile) $('config-file').textContent = `配置：${state.panel.configFile}`;
   updateLive();
@@ -242,6 +309,13 @@ function connect() {
     try {
       const { id, line } = JSON.parse(event.data);
       if (selected === id) appendLogLine(line);
+    } catch {
+      /* ignore */
+    }
+  });
+  source.addEventListener('traffic', (event) => {
+    try {
+      paintTraffic(JSON.parse(event.data).tunnels);
     } catch {
       /* ignore */
     }

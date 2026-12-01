@@ -8,6 +8,7 @@ mod cli;
 mod config;
 mod config_writer;
 mod http;
+mod meter;
 mod secrets;
 mod session;
 mod ssh;

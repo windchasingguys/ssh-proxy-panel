@@ -50,6 +50,30 @@ function freePort() {
     });
   });
 }
+
+/** 从隧道对外端口真发一次请求，用来看流量统计会不会跟着动 */
+function sendThrough(port, payload = 'GET / HTTP/1.1\r\nHost: ui-check\r\n\r\n') {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port: Number(port), host: '127.0.0.1' });
+    let reply = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(reply);
+    }, 4000);
+    socket.on('connect', () => socket.write(payload));
+    socket.on('data', (chunk) => {
+      reply += chunk.toString('utf8');
+    });
+    socket.on('error', () => {
+      clearTimeout(timer);
+      resolve(reply);
+    });
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve(reply);
+    });
+  });
+}
 const results = [];
 const check = (name, ok, detail = '') => {
   results.push({ name, ok, detail });
@@ -379,6 +403,20 @@ async function main() {
     const routeCard = snapshot.cards.find((c) => c.status === 'up') || snapshot.cards[0];
     check('卡片上的本地端口 / 边缘机 / 目标链路完整', Boolean(routeCard && /→/.test(routeCard.route) && /\d+\.\d+\.\d+\.\d+:\d+/.test(routeCard.route)), routeCard?.route);
 
+    // 流量统计：总计 / 本次，上下行分开（数字是应用层字节）
+    const trafficText = await evaluate(
+      `(document.querySelector('.card .traffic')?.textContent || '').replace(/\\s+/g, ' ').trim()`,
+    );
+    check(
+      '卡片上显示流量：总计 + 本次、上下行分开',
+      /总计/.test(trafficText) && /本次/.test(trafficText) && /↑/.test(trafficText) && /↓/.test(trafficText),
+      trafficText,
+    );
+    const trafficCellCount = await evaluate(`document.querySelectorAll('.card [data-traffic]').length`);
+    check('每条隧道的流量有 4 个计数（总计上下行 + 本次上下行）', trafficCellCount >= 4, `${trafficCellCount} 个`);
+    const chipTraffic = await evaluate(`(document.getElementById('chip-traffic')?.textContent || '').replace(/\\s+/g, ' ').trim()`);
+    check('顶栏有所有隧道的累计流量', /流量/.test(chipTraffic) && /↑/.test(chipTraffic) && /↓/.test(chipTraffic), chipTraffic);
+
     // 边缘机信息默认脱敏（截图分享用），可一键切回
     const gridText = await evaluate(`document.getElementById('grid').textContent`);
     check('默认隐藏边缘机用户与地址', !gridText.includes('edge.example.com') && !gridText.includes('deploy@'), (gridText.match(/[a-z]\*\*\*[^\s→]*/i) || [''])[0]);
@@ -415,9 +453,32 @@ async function main() {
         : toggled?.desired === false && toggled?.status === 'stopped';
       check('点开关后状态真的跟着变（UI→API 生效）', Boolean(okToggle), `${firstId} desired=${toggled?.desired} status=${toggled?.status}`);
 
-      // 再点回来，让截图里是“全部正常”的状态
-      await evaluate(`(() => { document.querySelector('input[data-act="toggle"]').click(); return true; })()`);
-      await sleep(1800);
+      // 流量统计：真发一次数据，卡片上的数字要跟着动（不是画上去的占位符）
+      // 刚才那一下可能把隧道点开了，也可能点关了（取决于它原本开着还是关着），所以这里先确保它在跑
+      let live = toggled;
+      if (!live?.desired) {
+        await fetch(new URL(`/api/tunnels/${firstId}/start`, url), { method: 'POST', headers: apiHeaders });
+      }
+      for (let i = 0; i < 40 && live?.status !== 'up'; i += 1) {
+        await sleep(250);
+        live = (await readState()).tunnels?.find((t) => t.id === firstId);
+      }
+      if (live?.status === 'up' && live?.localPort) {
+        const beforeCell = await evaluate(`(document.querySelector('.card [data-traffic="sessionUp"]')?.textContent || '')`);
+        await sendThrough(live.localPort);
+        let sessionUp = beforeCell;
+        for (let i = 0; i < 20; i += 1) {
+          await sleep(250);
+          sessionUp = await evaluate(`(document.querySelector('.card [data-traffic="sessionUp"]')?.textContent || '')`);
+          if (/[1-9]/.test(sessionUp)) break;
+        }
+        check('真发数据后卡片上的流量跟着变', /[1-9]/.test(sessionUp) && sessionUp !== beforeCell, `${beforeCell} → ${sessionUp}`);
+      } else {
+        check('真发数据后卡片上的流量跟着变', false, `隧道没进入 up（status=${live?.status}），没法验证`);
+      }
+
+      // 截图里要“全部正常”，所以最后停在开着（上一步很可能已经开着）
+      await sleep(600);
 
       // 打开日志抽屉
       await evaluate(`document.querySelector('button[data-act="logs"]').click()`);
